@@ -1,0 +1,90 @@
+name: build-release
+
+# Clone upstream honk at a pinned ref, apply the simple-obfs patch,
+# build the production binary (musl static + real eBPF + embedded UI)
+# the same way upstream does, and publish it as a Release asset.
+# Mirrors upstream .github/workflows/release.yml build steps;
+# not yet verified end-to-end on Actions.
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream daeuniverse/honk commit/tag to build"
+        required: true
+        default: "62465a1c867b74e6e15d4b21329af9bc1dd74c67"
+      release_tag:
+        description: "Release tag to create (e.g. v0.1.0-beta.8-obfs.1)"
+        required: true
+        default: "v0.1.0-beta.8-obfs.1"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout patch repo
+        uses: actions/checkout@v4
+
+      - name: Clone upstream honk
+        run: |
+          git clone https://github.com/daeuniverse/honk.git honk-src
+          cd honk-src
+          git checkout "${{ inputs.upstream_ref }}"
+
+      - name: Apply simple-obfs patch
+        working-directory: honk-src
+        run: git apply ../honk-simple-obfs.patch
+
+      - name: Install Rust (workspace toolchain)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run obfs tests
+        working-directory: honk-src
+        run: cargo test -p honk-outbound shadowsocks::obfs
+
+      - name: Install just
+        run: |
+          curl -fsSL https://just.systems/install.sh | bash -s -- --to "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install eBPF toolchain
+        working-directory: honk-src
+        run: |
+          ebpf_channel=$(grep -oP '^channel\s*=\s*"\K[^"]+' crates/honk-ebpf/rust-toolchain.toml)
+          rustup toolchain install "$ebpf_channel" --component rust-src,llvm-tools
+          sudo apt-get update && sudo apt-get install -y zstd
+          source .github/ci/pins.env
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/bpf-linker.tar.zst" \
+            "https://github.com/aya-rs/bpf-linker/releases/download/v$BPF_LINKER_VERSION/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "$BPF_LINKER_SHA256  $RUNNER_TEMP/bpf-linker.tar.zst" | sha256sum -c -
+          zstd -dc "$RUNNER_TEMP/bpf-linker.tar.zst" | tar -xf - -C "$CARGO_HOME/bin"
+          bpf-linker --version
+
+      - name: Build production binary
+        working-directory: honk-src
+        run: just build-musl-embedded-ui
+
+      - name: Collect binary
+        run: |
+          bin=$(find honk-src/target -name honk-core -type f -path '*musl*release*' | head -1)
+          test -n "$bin"
+          cp "$bin" honk-core-obfs-musl
+          ls -lh honk-core-obfs-musl
+          sha256sum honk-core-obfs-musl > honk-core-obfs-musl.sha256
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: ${{ inputs.release_tag }}
+          body: |
+            Honk + simple-obfs plugin support.
+            Upstream: daeuniverse/honk @ ${{ inputs.upstream_ref }}
+            musl static, real eBPF, embedded native UI (x86_64).
+          files: |
+            honk-core-obfs-musl
+            honk-core-obfs-musl.sha256
