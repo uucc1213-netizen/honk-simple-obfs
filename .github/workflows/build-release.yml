@@ -72,9 +72,9 @@ jobs:
         run: |
           bin=$(find honk-src/target -name honk-core -type f -path '*musl*release*' | head -1)
           test -n "$bin"
-          cp "$bin" honk-core-obfs-musl
-          ls -lh honk-core-obfs-musl
-          sha256sum honk-core-obfs-musl > honk-core-obfs-musl.sha256
+          cp "$bin" honk-core
+          ls -lh honk-core
+          sha256sum honk-core > honk-core.sha256
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
@@ -86,5 +86,5 @@ jobs:
             Upstream: daeuniverse/honk @ ${{ inputs.upstream_ref }}
             musl static, real eBPF, embedded native UI (x86_64).
           files: |
-            honk-core-obfs-musl
-            honk-core-obfs-musl.sha256
+            honk-core
+            honk-core.sha256
