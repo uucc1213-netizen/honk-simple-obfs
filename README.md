@@ -33,3 +33,19 @@
 - iStoreOS 面板一键升级 Honk 会覆盖自编译版，obfs 随之失效。升级前先按上面流程重编，或接受暂时失去 obfs 节点。
 - 替换二进制前备份现行版，出问题覆盖回去重启即回滚。
 - 本项目遵循上游 GPL-3.0 许可。
+
+## 使用方法
+
+前提：x86_64 软路由（iStoreOS / OpenWrt），内核 6.12+。ARM 用不了。
+
+1. 到 [Releases](https://github.com/uucc1213-netizen/honk-simple-obfs/releases) 下载二进制。当前 `v0.1.0-beta.8-obfs.1` 的资产名是 `honk-core-obfs-musl`，下载后改名为 `honk-core`；下个版本起资产名直接就是 `honk-core`。旁边 `.sha256` 是校验文件，可选。
+2. 备份原版：`cp /usr/bin/honk-core /usr/bin/honk-core.bak`
+3. 把下载的 `honk-core` 传到软路由覆盖 `/usr/bin/honk-core`，加执行权限：`chmod +x /usr/bin/honk-core`
+4. 重启 Honk：`/etc/init.d/honk start`（不要用 `reload`，会停服务）。
+5. 配置不用改：带 simple-obfs 插件的 SS 节点订阅会自动识别、进组，面板里直接选。
+
+注意：
+
+- 面板一键升级 Honk 会覆盖自编译版，obfs 随之失效，别点；升级先等本仓库出新 Release 再替换。
+- UDP 不走 obfs（协议只支持 TCP）：obfs 节点 UDP 按 SS 原生直连，机场只开 TCP 时 UDP 不通，TCP 不受影响。
+- 出问题把备份覆盖回去重启即回滚。
