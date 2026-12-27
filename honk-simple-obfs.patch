@@ -1,0 +1,1159 @@
+diff --git a/crates/honk-core/src/subscription.rs b/crates/honk-core/src/subscription.rs
+index df44374..362d474 100644
+--- a/crates/honk-core/src/subscription.rs
++++ b/crates/honk-core/src/subscription.rs
+@@ -54,6 +54,17 @@ pub(crate) enum SubscriptionFormat {
+     Records,
+ }
+ 
++/// simple-obfs is the one Shadowsocks plugin the outbound implements;
++/// every other plugin stays unsupported at admission.
++pub(super) fn is_simple_obfs_plugin(plugin: Option<&str>) -> bool {
++    let Some(plugin) = plugin else { return false };
++    let name = plugin.split(';').next().unwrap_or("").trim();
++    matches!(
++        name.to_ascii_lowercase().as_str(),
++        "obfs" | "simple-obfs" | "obfs-local"
++    )
++}
++
+ struct ParsedSubscription {
+     nodes: Vec<Node>,
+     format: SubscriptionFormat,
+@@ -285,14 +296,15 @@ impl<'a> AdmissionOwner<'a> {
+         match kind {
+             IndexedOutcomeKind::Node(node) => {
+                 if node.shadowsocks().is_some_and(|config| {
+-                    config
++                    (config
+                         .plugin
+                         .as_deref()
+                         .is_some_and(|value| !value.trim().is_empty())
+                         || config
+                             .plugin_opts
+                             .as_deref()
+-                            .is_some_and(|value| !value.trim().is_empty())
++                            .is_some_and(|value| !value.trim().is_empty()))
++                        && !is_simple_obfs_plugin(config.plugin.as_deref())
+                 }) {
+                     self.emit_indexed(
+                         "unsupported-subscription-entry",
+diff --git a/crates/honk-core/src/subscription/clash.rs b/crates/honk-core/src/subscription/clash.rs
+index 96a3392..3457b04 100644
+--- a/crates/honk-core/src/subscription/clash.rs
++++ b/crates/honk-core/src/subscription/clash.rs
+@@ -17,7 +17,8 @@ use self::fields::{
+     text_alias as yaml_text_alias, u64_alias as yaml_u64_alias,
+ };
+ use super::{
+-    FieldError, QUIC_DISABLE_MTU_KEYS, finish_import, physical_draft, requires_tls, yaml_value,
++    FieldError, QUIC_DISABLE_MTU_KEYS, finish_import, is_simple_obfs_plugin, physical_draft,
++    requires_tls, yaml_value,
+ };
+ 
+ const STREAM_WINDOW_KEYS: &[&str] = &[
+@@ -107,10 +108,11 @@ fn validate_source(mapping: &Mapping) -> Result<ProxySource, &'static str> {
+         return Err("XHTTP options require a stream protocol");
+     }
+ 
++    let plugin = yaml_text_alias(mapping, &["plugin"])?;
+     reject_active_unless(
+         mapping,
+         &["plugin", "plugin-opts", "plugin_opts"],
+-        false,
++        protocol == NodeProtocol::SS && is_simple_obfs_plugin(plugin.as_deref()),
+         "proxy plugins are unsupported",
+     )?;
+     if !protocol.capabilities().tls
+@@ -272,6 +274,27 @@ fn apply_protocol(mapping: &Mapping, node: &mut Node) -> Result<(), &'static str
+         OutboundConfig::Shadowsocks(config) => {
+             config.password = password;
+             config.encryption = cipher;
++            config.plugin = yaml_text_alias(mapping, &["plugin"])?;
++            // mihomo plugin-opts is a mapping {mode, host}; normalize
++            // to the SIP003 option string the outbound parses. A plain
++            // string passes through unchanged.
++            let opts =
++                yaml_value(mapping, "plugin-opts").or_else(|| yaml_value(mapping, "plugin_opts"));
++            config.plugin_opts = match opts {
++                Some(Value::Mapping(opts)) => {
++                    let mode = yaml_text_alias(opts, &["mode", "obfs"])?;
++                    let host = yaml_text_alias(opts, &["host", "obfs-host"])?;
++                    let mut parts = Vec::new();
++                    if let Some(mode) = mode {
++                        parts.push(format!("obfs={mode}"));
++                    }
++                    if let Some(host) = host {
++                        parts.push(format!("obfs-host={host}"));
++                    }
++                    (!parts.is_empty()).then(|| parts.join(";"))
++                }
++                _ => yaml_text_alias(mapping, &["plugin-opts", "plugin_opts"])?,
++            };
+         }
+         OutboundConfig::Socks5(config) => {
+             config.username = username;
+diff --git a/crates/honk-core/src/subscription/json.rs b/crates/honk-core/src/subscription/json.rs
+index 0b72615..2c5c02d 100644
+--- a/crates/honk-core/src/subscription/json.rs
++++ b/crates/honk-core/src/subscription/json.rs
+@@ -154,7 +154,7 @@ fn normalize_sip008(value: Value) -> NodeResult {
+                 .ok_or("SIP008 server port must be an integer")?,
+         ),
+     };
+-    if plugin.is_some() || opts.is_some() {
++    if (plugin.is_some() || opts.is_some()) && !super::is_simple_obfs_plugin(plugin.as_deref()) {
+         return Err(EntryIssue::Admission("proxy plugins are unsupported"));
+     }
+     Ok(physical_draft(
+@@ -164,7 +164,8 @@ fn normalize_sip008(value: Value) -> NodeResult {
+         OutboundConfig::Shadowsocks(ShadowsocksConfig {
+             password,
+             encryption,
+-            ..Default::default()
++            plugin,
++            plugin_opts: opts,
+         }),
+     ))
+ }
+diff --git a/crates/honk-core/src/subscription/json/sing_box.rs b/crates/honk-core/src/subscription/json/sing_box.rs
+index 6730034..da4a28f 100644
+--- a/crates/honk-core/src/subscription/json/sing_box.rs
++++ b/crates/honk-core/src/subscription/json/sing_box.rs
+@@ -90,9 +90,13 @@ pub(super) fn normalize(value: Value) -> NodeResult {
+                 "multiplex",
+                 "sing-box Shadowsocks multiplex is unsupported",
+             )?;
+-            if plugin.is_some() || opts.is_some() {
++            if (plugin.is_some() || opts.is_some())
++                && !super::super::is_simple_obfs_plugin(plugin.as_deref())
++            {
+                 errors.reject(At::Plugin, "proxy plugins are unsupported");
+             }
++            c.plugin = plugin;
++            c.plugin_opts = opts;
+         }
+         OutboundConfig::Socks5(c) => {
+             if s.remove("version")
+diff --git a/crates/honk-core/src/subscription/records.rs b/crates/honk-core/src/subscription/records.rs
+index 28422b9..47bd269 100644
+--- a/crates/honk-core/src/subscription/records.rs
++++ b/crates/honk-core/src/subscription/records.rs
+@@ -188,14 +188,36 @@ fn normalize_protocol(
+                 take_credential_alias(&mut options, &["password"])?.or_else(|| positional(1));
+             c.encryption = Some(required(cipher)?);
+             c.password = Some(required(password)?);
+-            if take_any_active(&mut options, &["plugin", "plugin-opts", "plugin_opts"]) {
++            // SIP003 plugin fields, plus the Surge/QX spelling
++            // obfs=http|tls with obfs-host. Only simple-obfs is
++            // implemented; other plugins stay rejected.
++            let plugin = take_raw(&mut options, &["plugin"]).filter(|v| !v.trim().is_empty());
++            let plugin_opts = take_raw(&mut options, &["plugin-opts", "plugin_opts"])
++                .filter(|v| !v.trim().is_empty());
++            if (plugin.is_some() || plugin_opts.is_some())
++                && !super::is_simple_obfs_plugin(plugin.as_deref())
++            {
+                 return Err("Shadowsocks plugins are unsupported");
+             }
++            c.plugin = plugin;
++            c.plugin_opts = plugin_opts;
+             if let Some(v) = take_raw(&mut options, &["obfs"])
+                 && !v.trim().is_empty()
+                 && (dialect == Dialect::Named || !v.eq_ignore_ascii_case("none"))
+             {
+-                return Err("Shadowsocks obfuscation is unsupported");
++                let mode = v.trim().to_ascii_lowercase();
++                if !matches!(mode.as_str(), "http" | "tls") {
++                    return Err("Shadowsocks obfuscation is unsupported");
++                }
++                let host = take_raw(&mut options, &["obfs-host", "obfs_host"])
++                    .filter(|v| !v.trim().is_empty());
++                c.plugin = Some("obfs".into());
++                c.plugin_opts = Some(match host {
++                    Some(host) => format!("obfs={mode};obfs-host={}", host.trim()),
++                    None => format!("obfs={mode}"),
++                });
++            } else {
++                let _ = take_raw(&mut options, &["obfs-host", "obfs_host"]);
+             }
+         }
+         OutboundConfig::Socks5(c) => {
+diff --git a/crates/honk-core/src/subscription/tests.rs b/crates/honk-core/src/subscription/tests.rs
+index 6714ee7..87835cf 100644
+--- a/crates/honk-core/src/subscription/tests.rs
++++ b/crates/honk-core/src/subscription/tests.rs
+@@ -306,7 +306,7 @@ fn test_parse_subscription_keeps_valid_sibling_after_intrinsic_rejection() {
+ }
+ 
+ #[test]
+-fn test_parse_subscription_skips_proxy_plugins() {
++fn test_parse_subscription_admits_simple_obfs_skips_other_plugins() {
+     let clash = Subscription {
+         sub_type: SubscriptionType::Clash,
+         ..Default::default()
+@@ -331,8 +331,17 @@ fn test_parse_subscription_skips_proxy_plugins() {
+ "#,
+     )
+     .unwrap();
+-    assert_eq!(clash_nodes.len(), 1);
+-    assert_eq!(clash_nodes[0].name, "plain");
++    // simple-obfs is implemented, so the obfs node is admitted with
++    // its plugin fields normalized to SIP003 options.
++    assert_eq!(clash_nodes.len(), 2);
++    assert_eq!(clash_nodes[0].name, "obfs");
++    let obfs_config = clash_nodes[0].shadowsocks().unwrap();
++    assert_eq!(obfs_config.plugin.as_deref(), Some("obfs"));
++    assert_eq!(
++        obfs_config.plugin_opts.as_deref(),
++        Some("obfs=http;obfs-host=mask.example")
++    );
++    assert_eq!(clash_nodes[1].name, "plain");
+ 
+     let simple = Subscription {
+         sub_type: SubscriptionType::Simple,
+@@ -346,8 +355,21 @@ fn test_parse_subscription_skips_proxy_plugins() {
+         ),
+     )
+     .unwrap();
+-    assert_eq!(simple_nodes.len(), 1);
+-    assert_eq!(simple_nodes[0].name, "plain");
++    assert_eq!(simple_nodes.len(), 2);
++    assert_eq!(simple_nodes[0].name, "obfs");
++    assert_eq!(simple_nodes[1].name, "plain");
++
++    // Other plugins are still skipped.
++    let v2ray_nodes = parse_subscription_content(
++        &simple,
++        concat!(
++            "ss://YWVzLTI1Ni1nY206cGFzcw@1.2.3.4:8388?plugin=v2ray-plugin%3Bmode%3Dwebsocket#v2ray\n",
++            "socks5://127.0.0.1:1080#plain"
++        ),
++    )
++    .unwrap();
++    assert_eq!(v2ray_nodes.len(), 1);
++    assert_eq!(v2ray_nodes[0].name, "plain");
+ }
+ 
+ #[test]
+diff --git a/crates/honk-outbound/src/proxy/shadowsocks/mod.rs b/crates/honk-outbound/src/proxy/shadowsocks/mod.rs
+index 9d7371b..96057f1 100644
+--- a/crates/honk-outbound/src/proxy/shadowsocks/mod.rs
++++ b/crates/honk-outbound/src/proxy/shadowsocks/mod.rs
+@@ -31,6 +31,7 @@ pub(super) use chain::SsExit;
+ mod datagram;
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+ mod gro;
++pub(crate) mod obfs;
+ mod stream;
+ 
+ use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
+@@ -348,6 +349,16 @@ impl ShadowsocksHandler {
+         key
+     }
+ 
++    /// simple-obfs framing for this node, if configured. Unsupported
++    /// plugins fail the dial instead of silently going plain.
++    fn obfs_config(node: &Node) -> anyhow::Result<Option<obfs::ObfsConfig>> {
++        let config = node.shadowsocks().unwrap();
++        match obfs::parse_plugin(config.plugin.as_deref(), config.plugin_opts.as_deref()) {
++            Some(result) => result.map(Some),
++            None => Ok(None),
++        }
++    }
++
+     /// Shared dial tail: run the cipher-family prologue on the connected
+     /// server stream and return the inline codec stream (no relay task).
+     async fn start_relay<T: stream::SsTransport>(
+@@ -423,8 +434,18 @@ impl TcpOutbound for ShadowsocksHandler {
+         crate::runtime::flow_observation::milestone(
+             crate::runtime::flow_observation::Milestone::TransportReady,
+         );
+-        self.start_relay(method, password, server, header, target, target_domain)
+-            .await
++        match Self::obfs_config(node)? {
++            Some(obfs) => {
++                let server: Box<dyn AsyncReadWrite> =
++                    Box::new(obfs::ObfsStream::new(server, &obfs, node.host(), node.port));
++                self.start_relay(method, password, server, header, target, target_domain)
++                    .await
++            }
++            None => {
++                self.start_relay(method, password, server, header, target, target_domain)
++                    .await
++            }
++        }
+     }
+ 
+     async fn dial_with_tcp(
+@@ -442,8 +463,18 @@ impl TcpOutbound for ShadowsocksHandler {
+         crate::runtime::flow_observation::milestone(
+             crate::runtime::flow_observation::Milestone::TransportReady,
+         );
+-        self.start_relay(method, password, server, header, target, target_domain)
+-            .await
++        match Self::obfs_config(node)? {
++            Some(obfs) => {
++                let server: Box<dyn AsyncReadWrite> =
++                    Box::new(obfs::ObfsStream::new(server, &obfs, node.host(), node.port));
++                self.start_relay(method, password, server, header, target, target_domain)
++                    .await
++            }
++            None => {
++                self.start_relay(method, password, server, header, target, target_domain)
++                    .await
++            }
++        }
+     }
+ 
+     async fn dial_over(
+@@ -458,6 +489,15 @@ impl TcpOutbound for ShadowsocksHandler {
+         let method = config.encryption.as_deref().unwrap_or("aes-128-gcm");
+         let password = config.password.as_deref().unwrap_or("");
+         let header = addr::encode_address(target, target_domain)?;
++        let carrier: Box<dyn AsyncReadWrite> = match Self::obfs_config(&runtime.node)? {
++            Some(obfs) => Box::new(obfs::ObfsStream::new(
++                carrier,
++                &obfs,
++                runtime.node.host(),
++                runtime.node.port,
++            )),
++            None => carrier,
++        };
+         self.start_relay(method, password, carrier, header, target, target_domain)
+             .await
+     }
+diff --git a/crates/honk-outbound/src/proxy/shadowsocks/obfs.rs b/crates/honk-outbound/src/proxy/shadowsocks/obfs.rs
+new file mode 100644
+index 0000000..8157617
+--- /dev/null
++++ b/crates/honk-outbound/src/proxy/shadowsocks/obfs.rs
+@@ -0,0 +1,829 @@
++//! simple-obfs client framing for Shadowsocks (SIP003 `obfs` plugin).
++//!
++//! Wire-compatible with the mihomo `transport/simple-obfs` reference and
++//! the original simple-obfs server:
++//! - `http` mode: the first client write is wrapped in a fake HTTP
++//!   websocket-upgrade request; the server's first response carries a
++//!   fake HTTP response header terminated by `\r\n\r\n`, after which the
++//!   stream is raw.
++//! - `tls` mode: the first client write rides in the session-ticket
++//!   extension of a fake TLS ClientHello; later writes are wrapped in
++//!   TLS application-data records (`17 03 03 <len:u16be>`). The server
++//!   answers with fake ServerHello / ChangeCipherSpec records followed
++//!   by application-data records.
++//!
++//! Unlike the reference client, reads here are half-packet safe: HTTP
++//! response headers and TLS records may arrive split across reads.
++//!
++//! simple-obfs is TCP-only; UDP for an obfs node goes over plain
++//! Shadowsocks UDP (see `ShadowsocksHandler::udp_transport`).
++
++use std::collections::VecDeque;
++use std::fmt;
++use std::io;
++use std::pin::Pin;
++use std::task::{Context, Poll, ready};
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use base64::Engine;
++use rand::{Rng, RngExt};
++use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
++
++const TLS_CHUNK: usize = 1 << 14;
++const MAX_HTTP_HEADER: usize = 64 * 1024;
++/// Bound framed-but-unflushed output so a slow peer cannot grow memory
++/// without limit; `poll_write` applies backpressure past this.
++const MAX_PENDING_OUT: usize = 256 * 1024;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum ObfsMode {
++    Http,
++    Tls,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct ObfsConfig {
++    pub mode: ObfsMode,
++    /// Fake host (HTTP `Host` / TLS SNI). `None` falls back to the
++    /// node host at dial time.
++    pub host: Option<String>,
++}
++
++/// Parse the SIP003 plugin fields of a Shadowsocks node.
++///
++/// Returns `None` when no plugin is configured, `Some(Err(..))` for a
++/// plugin this build does not implement (anything but simple-obfs) or
++/// malformed options, and `Some(Ok(..))` for simple-obfs.
++pub(crate) fn parse_plugin(
++    plugin: Option<&str>,
++    plugin_opts: Option<&str>,
++) -> Option<anyhow::Result<ObfsConfig>> {
++    let plugin = plugin.map(str::trim).filter(|p| !p.is_empty());
++    let opts = plugin_opts.map(str::trim).filter(|o| !o.is_empty());
++    let Some(plugin) = plugin else {
++        // Options without a plugin name carry no meaning; treat a lone
++        // obfs option string as unsupported rather than silently plain.
++        return opts.map(|_| {
++            Err(anyhow::anyhow!(
++                "Shadowsocks plugin options without a plugin"
++            ))
++        });
++    };
++    // SIP003 share links pack options after ';' in the plugin field.
++    let (name, inline_opts) = match plugin.split_once(';') {
++        Some((name, rest)) => (name.trim(), Some(rest.trim())),
++        None => (plugin, None),
++    };
++    if !matches!(
++        name.to_ascii_lowercase().as_str(),
++        "obfs" | "simple-obfs" | "obfs-local"
++    ) {
++        return Some(Err(anyhow::anyhow!(
++            "unsupported Shadowsocks plugin: {name}"
++        )));
++    }
++    let mut mode = ObfsMode::Http;
++    let mut host = None;
++    for part in [inline_opts, opts].into_iter().flatten() {
++        for pair in part.split(';') {
++            let pair = pair.trim();
++            if pair.is_empty() {
++                continue;
++            }
++            let Some((key, value)) = pair.split_once('=') else {
++                return Some(Err(anyhow::anyhow!("malformed simple-obfs option: {pair}")));
++            };
++            match key.trim().to_ascii_lowercase().as_str() {
++                // SIP003 spelling is obfs/obfs-host; mihomo YAML uses
++                // mode/host. Accept both.
++                "obfs" | "mode" => {
++                    mode = match value.trim().to_ascii_lowercase().as_str() {
++                        "http" => ObfsMode::Http,
++                        "tls" => ObfsMode::Tls,
++                        other => {
++                            return Some(Err(anyhow::anyhow!(
++                                "unsupported simple-obfs mode: {other}"
++                            )));
++                        }
++                    };
++                }
++                "obfs-host" | "host" => {
++                    let value = value.trim();
++                    if !value.is_empty() {
++                        host = Some(value.to_string());
++                    }
++                }
++                // Unknown keys (e.g. obfs-uri) do not change framing.
++                _ => {}
++            }
++        }
++    }
++    Some(Ok(ObfsConfig { mode, host }))
++}
++
++enum ReadState {
++    /// HTTP: still waiting for the fake response header terminator.
++    HttpHeader,
++    /// HTTP after the header: raw passthrough.
++    Raw,
++    /// TLS: collecting a 5-byte record header.
++    TlsHeader,
++    /// TLS: skipping a non-application-data record payload.
++    TlsSkip(usize),
++    /// TLS: delivering an application-data record payload.
++    TlsData(usize),
++}
++
++pub(crate) struct ObfsStream<S> {
++    inner: S,
++    mode: ObfsMode,
++    host: String,
++    port: u16,
++    first_write: bool,
++    /// TLS first-flight bytes held until enough accumulate for the
++    /// ClientHello session ticket (some obfs servers reject a ticket
++    /// carrying only the SS salt).
++    first_buf: Vec<u8>,
++    /// TLS: non-application records skipped in the fake handshake
++    /// (ServerHello + ChangeCipherSpec); the next record carries data
++    /// even though its type byte is 0x16, matching mihomo/simple-obfs.
++    tls_handshake_skipped: u8,
++    out: VecDeque<u8>,
++    read_state: ReadState,
++    /// Raw bytes read from `inner` not yet de-framed.
++    raw: VecDeque<u8>,
++    /// De-framed bytes not yet delivered to the caller.
++    plain: VecDeque<u8>,
++    eof: bool,
++}
++
++impl<S> fmt::Debug for ObfsStream<S> {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("ObfsStream")
++            .field("mode", &self.mode)
++            .field("host", &self.host)
++            .finish_non_exhaustive()
++    }
++}
++
++impl<S> ObfsStream<S> {
++    pub(crate) fn new(inner: S, config: &ObfsConfig, fallback_host: &str, port: u16) -> Self {
++        let host = config
++            .host
++            .clone()
++            .unwrap_or_else(|| fallback_host.to_string());
++        Self {
++            inner,
++            mode: config.mode,
++            host,
++            port,
++            first_write: true,
++            first_buf: Vec::new(),
++            tls_handshake_skipped: 0,
++            out: VecDeque::new(),
++            read_state: match config.mode {
++                ObfsMode::Http => ReadState::HttpHeader,
++                ObfsMode::Tls => ReadState::TlsHeader,
++            },
++            raw: VecDeque::new(),
++            plain: VecDeque::new(),
++            eof: false,
++        }
++    }
++
++    fn frame(&mut self, data: &[u8]) {
++        match self.mode {
++            ObfsMode::Http => {
++                if self.first_write {
++                    self.first_write = false;
++                    let header = http_request_header(&self.host, self.port, data.len());
++                    self.out.extend(header);
++                }
++                self.out.extend(data.iter().copied());
++            }
++            ObfsMode::Tls => {
++                let mut data = data;
++                let combined;
++                if self.first_write {
++                    self.first_buf.extend_from_slice(data);
++                    if self.first_buf.len() < 64 {
++                        return;
++                    }
++                    combined = std::mem::take(&mut self.first_buf);
++                    data = &combined;
++                }
++                for chunk in data.chunks(TLS_CHUNK) {
++                    if self.first_write {
++                        self.first_write = false;
++                        self.out.extend(client_hello(chunk, &self.host));
++                    } else {
++                        self.out.extend([0x17, 0x03, 0x03]);
++                        self.out.extend((chunk.len() as u16).to_be_bytes());
++                        self.out.extend(chunk.iter().copied());
++                    }
++                }
++            }
++        }
++    }
++
++    /// Try to write framed output to the inner stream.
++    /// Ok(true) = fully flushed, Ok(false) = would block.
++    fn flush_out(&mut self, cx: &mut Context<'_>) -> io::Result<bool>
++    where
++        S: AsyncWrite + Unpin,
++    {
++        while !self.out.is_empty() {
++            let Self { inner, out, .. } = self;
++            let (head, _) = out.as_slices();
++            match Pin::new(inner).poll_write(cx, head) {
++                Poll::Ready(Ok(0)) => {
++                    return Err(io::Error::new(
++                        io::ErrorKind::WriteZero,
++                        "simple-obfs underlying write returned zero",
++                    ));
++                }
++                Poll::Ready(Ok(n)) => {
++                    out.drain(..n);
++                }
++                Poll::Ready(Err(e)) => return Err(e),
++                Poll::Pending => return Ok(false),
++            }
++        }
++        Ok(true)
++    }
++
++    /// De-frame whatever sits in `raw` into `plain`. Returns false when
++    /// more raw bytes are needed before anything can be delivered.
++    fn deframe(&mut self, plain: &mut VecDeque<u8>) -> io::Result<bool> {
++        match self.read_state {
++            ReadState::Raw => {
++                if self.raw.is_empty() {
++                    return Ok(false);
++                }
++                plain.append(&mut self.raw);
++                Ok(true)
++            }
++            ReadState::HttpHeader => {
++                let buf = self.raw.make_contiguous();
++                let Some(idx) = find_subslice(buf, b"\r\n\r\n") else {
++                    if buf.len() > MAX_HTTP_HEADER {
++                        return Err(io::Error::new(
++                            io::ErrorKind::InvalidData,
++                            "simple-obfs http response header too large",
++                        ));
++                    }
++                    return Ok(false);
++                };
++                self.raw.drain(..idx + 4);
++                self.read_state = ReadState::Raw;
++                plain.append(&mut self.raw);
++                Ok(true)
++            }
++            ReadState::TlsHeader => {
++                if self.raw.len() < 5 {
++                    return Ok(false);
++                }
++                let header: Vec<u8> = self.raw.drain(..5).collect();
++                let len = u16::from_be_bytes([header[3], header[4]]) as usize;
++                self.read_state = if header[0] == 0x17 || self.tls_handshake_skipped >= 2 {
++                    ReadState::TlsData(len)
++                } else {
++                    // ServerHello / ChangeCipherSpec fake handshake
++                    // noise; the record after them carries data under
++                    // a 0x16 type byte (mihomo discards 105 bytes).
++                    self.tls_handshake_skipped += 1;
++                    ReadState::TlsSkip(len)
++                };
++                self.deframe(plain)
++            }
++            ReadState::TlsSkip(remain) => {
++                let take = remain.min(self.raw.len());
++                self.raw.drain(..take);
++                let remain = remain - take;
++                self.read_state = if remain == 0 {
++                    ReadState::TlsHeader
++                } else {
++                    ReadState::TlsSkip(remain)
++                };
++                if remain == 0 {
++                    self.deframe(plain)
++                } else {
++                    Ok(false)
++                }
++            }
++            ReadState::TlsData(remain) => {
++                if remain == 0 {
++                    self.read_state = ReadState::TlsHeader;
++                    return self.deframe(plain);
++                }
++                let take = remain.min(self.raw.len());
++                if take == 0 {
++                    return Ok(false);
++                }
++                plain.extend(self.raw.drain(..take));
++                let remain = remain - take;
++                self.read_state = if remain == 0 {
++                    ReadState::TlsHeader
++                } else {
++                    ReadState::TlsData(remain)
++                };
++                Ok(true)
++            }
++        }
++    }
++}
++
++fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
++    haystack
++        .windows(needle.len())
++        .position(|window| window == needle)
++}
++
++fn http_request_header(host: &str, port: u16, content_length: usize) -> Vec<u8> {
++    let mut rng = rand::rng();
++    let mut key = [0u8; 16];
++    rng.fill_bytes(&mut key);
++    let key = base64::engine::general_purpose::URL_SAFE.encode(key);
++    let host_header = if port == 80 {
++        host.to_string()
++    } else {
++        format!("{host}:{port}")
++    };
++    format!(
++        "GET / HTTP/1.1\r\n\
++         Host: {host_header}\r\n\
++         User-Agent: curl/7.{}.{}\r\n\
++         Upgrade: websocket\r\n\
++         Connection: Upgrade\r\n\
++         Sec-WebSocket-Key: {key}\r\n\
++         Content-Length: {content_length}\r\n\
++         \r\n",
++        rng.random_range(0..54),
++        rng.random_range(0..2),
++    )
++    .into_bytes()
++}
++
++/// Fake TLS ClientHello carrying `data` in the session-ticket
++/// extension, byte-layout compatible with mihomo's makeClientHelloMsg.
++fn client_hello(data: &[u8], server: &str) -> Vec<u8> {
++    let mut rng = rand::rng();
++    let mut random = [0u8; 28];
++    let mut session_id = [0u8; 32];
++    rng.fill_bytes(&mut random);
++    rng.fill_bytes(&mut session_id);
++    let timestamp = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map(|d| d.as_secs() as u32)
++        .unwrap_or(0);
++
++    let mut buf = Vec::with_capacity(217 + data.len() + server.len());
++    // Record header: handshake, TLS 1.0, length.
++    buf.push(22);
++    buf.extend([0x03, 0x01]);
++    buf.extend(((212 + data.len() + server.len()) as u16).to_be_bytes());
++    // ClientHello handshake header, TLS 1.2.
++    buf.push(1);
++    buf.push(0);
++    buf.extend(((208 + data.len() + server.len()) as u16).to_be_bytes());
++    buf.extend([0x03, 0x03]);
++    // Random (timestamp + 28 bytes), session id.
++    buf.extend(timestamp.to_be_bytes());
++    buf.extend(random);
++    buf.push(32);
++    buf.extend(session_id);
++    // Cipher suites.
++    buf.extend([0x00, 0x38]);
++    buf.extend([
++        0xc0, 0x2c, 0xc0, 0x30, 0x00, 0x9f, 0xcc, 0xa9, 0xcc, 0xa8, 0xcc, 0xaa, 0xc0, 0x2b, 0xc0,
++        0x2f, 0x00, 0x9e, 0xc0, 0x24, 0xc0, 0x28, 0x00, 0x6b, 0xc0, 0x23, 0xc0, 0x27, 0x00, 0x67,
++        0xc0, 0x0a, 0xc0, 0x14, 0x00, 0x39, 0xc0, 0x09, 0xc0, 0x13, 0x00, 0x33, 0x00, 0x9d, 0x00,
++        0x9c, 0x00, 0x3d, 0x00, 0x3c, 0x00, 0x35, 0x00, 0x2f, 0x00, 0xff,
++    ]);
++    // Compression methods.
++    buf.extend([0x01, 0x00]);
++    // Extensions length.
++    buf.extend(((79 + data.len() + server.len()) as u16).to_be_bytes());
++    // Session ticket extension carrying the payload.
++    buf.extend([0x00, 0x23]);
++    buf.extend((data.len() as u16).to_be_bytes());
++    buf.extend(data);
++    // Server name extension.
++    buf.extend([0x00, 0x00]);
++    buf.extend(((server.len() + 5) as u16).to_be_bytes());
++    buf.extend(((server.len() + 3) as u16).to_be_bytes());
++    buf.push(0);
++    buf.extend((server.len() as u16).to_be_bytes());
++    buf.extend(server.as_bytes());
++    // ec_point_formats, supported_groups, signature_algorithms,
++    // encrypt_then_mac, extended_master_secret.
++    buf.extend([0x00, 0x0b, 0x00, 0x04, 0x03, 0x01, 0x00, 0x02]);
++    buf.extend([
++        0x00, 0x0a, 0x00, 0x0a, 0x00, 0x08, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x19, 0x00, 0x18,
++    ]);
++    buf.extend([
++        0x00, 0x0d, 0x00, 0x20, 0x00, 0x1e, 0x06, 0x01, 0x06, 0x02, 0x06, 0x03, 0x05, 0x01, 0x05,
++        0x02, 0x05, 0x03, 0x04, 0x01, 0x04, 0x02, 0x04, 0x03, 0x03, 0x01, 0x03, 0x02, 0x03, 0x03,
++        0x02, 0x01, 0x02, 0x02, 0x02, 0x03,
++    ]);
++    buf.extend([0x00, 0x16, 0x00, 0x00]);
++    buf.extend([0x00, 0x17, 0x00, 0x00]);
++    buf
++}
++
++impl<S: AsyncRead + Unpin> AsyncRead for ObfsStream<S> {
++    fn poll_read(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &mut ReadBuf<'_>,
++    ) -> Poll<io::Result<()>> {
++        loop {
++            let mut plain = std::mem::take(&mut self.plain);
++            let deframed = self.deframe(&mut plain);
++            self.plain = plain;
++            deframed?;
++            if !self.plain.is_empty() {
++                let n = self.plain.len().min(buf.remaining());
++                let chunk: Vec<u8> = self.plain.drain(..n).collect();
++                buf.put_slice(&chunk);
++                return Poll::Ready(Ok(()));
++            }
++            if self.eof {
++                return Poll::Ready(Ok(()));
++            }
++            let mut tmp = [0u8; 16 * 1024];
++            let mut read_buf = ReadBuf::new(&mut tmp);
++            match Pin::new(&mut self.inner).poll_read(cx, &mut read_buf) {
++                Poll::Ready(Ok(())) => {
++                    let filled = read_buf.filled();
++                    if filled.is_empty() {
++                        self.eof = true;
++                    } else {
++                        self.raw.extend(filled.iter().copied());
++                    }
++                }
++                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
++                Poll::Pending => return Poll::Pending,
++            }
++        }
++    }
++}
++
++impl<S: AsyncWrite + Unpin> AsyncWrite for ObfsStream<S> {
++    fn poll_write(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        // Flush framed output first; apply backpressure when the peer
++        // is not draining.
++        match self.flush_out(cx) {
++            Ok(true) => {}
++            Ok(false) => {
++                if self.out.len() > MAX_PENDING_OUT {
++                    return Poll::Pending;
++                }
++            }
++            Err(e) => return Poll::Ready(Err(e)),
++        }
++        if buf.is_empty() {
++            return Poll::Ready(Ok(0));
++        }
++        self.frame(buf);
++        // Best-effort immediate flush; leftovers ride poll_flush /
++        // the next poll_write.
++        match self.flush_out(cx) {
++            Ok(_) => Poll::Ready(Ok(buf.len())),
++            Err(e) => Poll::Ready(Err(e)),
++        }
++    }
++
++    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        if self.first_write && !self.first_buf.is_empty() {
++            let buf = std::mem::take(&mut self.first_buf);
++            self.first_write = false;
++            let hello = client_hello(&buf, &self.host.clone());
++            self.out.extend(hello);
++        }
++        match self.flush_out(cx) {
++            Ok(true) => Pin::new(&mut self.inner).poll_flush(cx),
++            Ok(false) => Poll::Pending,
++            Err(e) => Poll::Ready(Err(e)),
++        }
++    }
++
++    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        ready!(self.as_mut().poll_flush(cx))?;
++        Pin::new(&mut self.inner).poll_shutdown(cx)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use tokio::io::{AsyncReadExt, AsyncWriteExt};
++
++    #[test]
++    fn parse_plugin_forms() {
++        assert!(parse_plugin(None, None).is_none());
++        assert!(parse_plugin(Some(""), Some("")).is_none());
++        let http = parse_plugin(Some("obfs"), Some("obfs=http;obfs-host=example.com"))
++            .unwrap()
++            .unwrap();
++        assert_eq!(http.mode, ObfsMode::Http);
++        assert_eq!(http.host.as_deref(), Some("example.com"));
++        let tls = parse_plugin(Some("simple-obfs;obfs=tls;obfs-host=cdn.example"), None)
++            .unwrap()
++            .unwrap();
++        assert_eq!(tls.mode, ObfsMode::Tls);
++        let yaml = parse_plugin(Some("obfs"), Some("mode=tls;host=cdn.example"))
++            .unwrap()
++            .unwrap();
++        assert_eq!(yaml.mode, ObfsMode::Tls);
++        assert!(
++            parse_plugin(Some("v2ray-plugin"), Some("mode=websocket"))
++                .unwrap()
++                .is_err()
++        );
++        assert!(
++            parse_plugin(Some("obfs"), Some("obfs=quic"))
++                .unwrap()
++                .is_err()
++        );
++    }
++
++    #[test]
++    fn client_hello_layout() {
++        let hello = client_hello(b"PAYLOAD", "example.com");
++        // Record length field covers everything after the 5-byte header.
++        let record_len = u16::from_be_bytes([hello[3], hello[4]]) as usize;
++        assert_eq!(hello.len(), 5 + record_len);
++        assert_eq!(&hello[..3], &[22, 0x03, 0x01]);
++        // Payload sits in the session-ticket extension.
++        let idx = find_subslice(&hello, b"PAYLOAD").unwrap();
++        assert_eq!(&hello[idx - 4..idx - 2], &[0x00, 0x23]);
++        assert_eq!(
++            u16::from_be_bytes([hello[idx - 2], hello[idx - 1]]) as usize,
++            7
++        );
++        assert!(find_subslice(&hello, b"example.com").is_some());
++    }
++
++    /// Server side of http obfs: strip the request header, answer with
++    /// a fake response header, then echo raw. Writes the response
++    /// header one byte at a time to prove half-packet safety.
++    async fn http_obfs_echo_server(mut sock: tokio::net::TcpStream) {
++        let mut buf = Vec::new();
++        let mut tmp = [0u8; 4096];
++        let header_end = loop {
++            let n = sock.read(&mut tmp).await.unwrap();
++            assert!(n > 0, "client closed before http header");
++            buf.extend_from_slice(&tmp[..n]);
++            if let Some(idx) = find_subslice(&buf, b"\r\n\r\n") {
++                break idx + 4;
++            }
++        };
++        assert!(buf.starts_with(b"GET / HTTP/1.1\r\n"));
++        let rest: Vec<u8> = buf.split_off(header_end);
++        let response = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
++        for byte in response {
++            sock.write_all(&[*byte]).await.unwrap();
++            sock.flush().await.unwrap();
++        }
++        if !rest.is_empty() {
++            sock.write_all(&rest).await.unwrap();
++        }
++        let mut echo = [0u8; 8192];
++        loop {
++            match sock.read(&mut echo).await {
++                Ok(0) | Err(_) => return,
++                Ok(n) => {
++                    if sock.write_all(&echo[..n]).await.is_err() {
++                        return;
++                    }
++                }
++            }
++        }
++    }
++
++    /// Server side of tls obfs: parse the ClientHello session ticket,
++    /// answer ServerHello + ChangeCipherSpec + app-data records, echo
++    /// app-data payloads back as app-data records. Splits the first
++    /// response across tiny writes.
++    async fn tls_obfs_echo_server(mut sock: tokio::net::TcpStream) {
++        let mut header = [0u8; 5];
++        sock.read_exact(&mut header).await.unwrap();
++        assert_eq!(header[0], 22);
++        let len = u16::from_be_bytes([header[3], header[4]]) as usize;
++        let mut hello = vec![0u8; len];
++        sock.read_exact(&mut hello).await.unwrap();
++        // Session ticket: 00 23 <len:u16> <payload>. It is the first
++        // extension; locate it after the fixed ClientHello prefix.
++        let idx = find_subslice(&hello, &[0x00, 0x23]).unwrap();
++        let payload_len = u16::from_be_bytes([hello[idx + 2], hello[idx + 3]]) as usize;
++        let payload = hello[idx + 4..idx + 4 + payload_len].to_vec();
++
++        let mut response = Vec::new();
++        // Fake ServerHello record (91-byte payload like simple-obfs).
++        response.extend([22, 0x03, 0x03, 0x00, 91]);
++        response.extend([0u8; 91]);
++        // ChangeCipherSpec.
++        response.extend([20, 0x03, 0x03, 0x00, 0x01, 0x01]);
++        // First payload as application data.
++        response.extend([0x17, 0x03, 0x03]);
++        response.extend((payload.len() as u16).to_be_bytes());
++        response.extend(&payload);
++        for chunk in response.chunks(3) {
++            sock.write_all(chunk).await.unwrap();
++            sock.flush().await.unwrap();
++        }
++        loop {
++            let mut rec = [0u8; 5];
++            if sock.read_exact(&mut rec).await.is_err() {
++                return;
++            }
++            assert_eq!(rec[0], 0x17);
++            let len = u16::from_be_bytes([rec[3], rec[4]]) as usize;
++            let mut data = vec![0u8; len];
++            if sock.read_exact(&mut data).await.is_err() {
++                return;
++            }
++            let mut out = vec![0x17, 0x03, 0x03];
++            out.extend((data.len() as u16).to_be_bytes());
++            out.extend(&data);
++            if sock.write_all(&out).await.is_err() {
++                return;
++            }
++        }
++    }
++
++    async fn echo_roundtrip(mode: ObfsMode) {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let server = tokio::spawn(async move {
++            let (sock, _) = listener.accept().await.unwrap();
++            match mode {
++                ObfsMode::Http => http_obfs_echo_server(sock).await,
++                ObfsMode::Tls => tls_obfs_echo_server(sock).await,
++            }
++        });
++        let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
++        let config = ObfsConfig {
++            mode,
++            host: Some("example.com".into()),
++        };
++        let mut stream = ObfsStream::new(sock, &config, "127.0.0.1", addr.port());
++
++        // First write (rides the fake handshake), then a large write
++        // crossing the TLS chunk size, read back in small pieces.
++        stream.write_all(b"hello obfs").await.unwrap();
++        let big: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
++        stream.write_all(&big).await.unwrap();
++        stream.flush().await.unwrap();
++
++        let mut got = vec![0u8; 10 + big.len()];
++        stream.read_exact(&mut got).await.unwrap();
++        assert_eq!(&got[..10], b"hello obfs");
++        assert_eq!(&got[10..], &big[..]);
++        drop(stream);
++        server.await.unwrap();
++    }
++
++    #[tokio::test]
++    async fn http_obfs_echo() {
++        echo_roundtrip(ObfsMode::Http).await;
++    }
++
++    #[tokio::test]
++    async fn tls_obfs_echo() {
++        echo_roundtrip(ObfsMode::Tls).await;
++    }
++
++    /// Bridge a TCP socket speaking server-side obfs to a plain duplex
++    /// stream running the mock Shadowsocks server: full client path
++    /// (handler dial -> obfs framing -> SS AEAD -> echo) end to end.
++    async fn obfs_ss_end_to_end(mode: ObfsMode) {
++        use crate::proxy::TcpOutbound;
++        use crate::test_support::{
++            TCP_TARGET, TCP_TARGET_HEADER, assert_legacy_bulk_echo, mock_legacy_tcp_server,
++        };
++        use honk_config::node::{Node, OutboundConfig, ShadowsocksConfig};
++        use std::net::SocketAddr;
++
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let server_addr = listener.local_addr().unwrap();
++        tokio::spawn(async move {
++            let (mut sock, _) = listener.accept().await.unwrap();
++            let (mut plain, ss_side) = tokio::io::duplex(1 << 20);
++            tokio::spawn(mock_legacy_tcp_server(ss_side, &TCP_TARGET_HEADER));
++            match mode {
++                ObfsMode::Http => {
++                    let mut buf = Vec::new();
++                    let mut tmp = [0u8; 4096];
++                    let header_end = loop {
++                        let n = sock.read(&mut tmp).await.unwrap();
++                        buf.extend_from_slice(&tmp[..n]);
++                        if let Some(idx) = find_subslice(&buf, b"\r\n\r\n") {
++                            break idx + 4;
++                        }
++                    };
++                    let rest: Vec<u8> = buf.split_off(header_end);
++                    sock.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
++                        .await
++                        .unwrap();
++                    if !rest.is_empty() {
++                        plain.write_all(&rest).await.unwrap();
++                    }
++                    let _ = tokio::io::copy_bidirectional(&mut sock, &mut plain).await;
++                }
++                ObfsMode::Tls => {
++                    let mut header = [0u8; 5];
++                    sock.read_exact(&mut header).await.unwrap();
++                    let len = u16::from_be_bytes([header[3], header[4]]) as usize;
++                    let mut hello = vec![0u8; len];
++                    sock.read_exact(&mut hello).await.unwrap();
++                    let idx = find_subslice(&hello, &[0x00, 0x23]).unwrap();
++                    let payload_len = u16::from_be_bytes([hello[idx + 2], hello[idx + 3]]) as usize;
++                    plain
++                        .write_all(&hello[idx + 4..idx + 4 + payload_len])
++                        .await
++                        .unwrap();
++                    let mut response = Vec::new();
++                    response.extend([22, 0x03, 0x03, 0x00, 91]);
++                    response.extend([0u8; 91]);
++                    response.extend([20, 0x03, 0x03, 0x00, 0x01, 0x01]);
++                    sock.write_all(&response).await.unwrap();
++                    let (mut sock_r, mut sock_w) = sock.into_split();
++                    let (mut plain_r, mut plain_w) = tokio::io::split(plain);
++                    let to_plain = tokio::spawn(async move {
++                        loop {
++                            let mut rec = [0u8; 5];
++                            if sock_r.read_exact(&mut rec).await.is_err() {
++                                return;
++                            }
++                            let len = u16::from_be_bytes([rec[3], rec[4]]) as usize;
++                            let mut data = vec![0u8; len];
++                            if sock_r.read_exact(&mut data).await.is_err() {
++                                return;
++                            }
++                            if plain_w.write_all(&data).await.is_err() {
++                                return;
++                            }
++                        }
++                    });
++                    let to_sock = tokio::spawn(async move {
++                        let mut buf = [0u8; 8192];
++                        loop {
++                            match plain_r.read(&mut buf).await {
++                                Ok(0) | Err(_) => return,
++                                Ok(n) => {
++                                    let mut out = vec![0x17, 0x03, 0x03];
++                                    out.extend((n as u16).to_be_bytes());
++                                    out.extend(&buf[..n]);
++                                    if sock_w.write_all(&out).await.is_err() {
++                                        return;
++                                    }
++                                }
++                            }
++                        }
++                    });
++                    let _ = tokio::join!(to_plain, to_sock);
++                }
++            }
++        });
++
++        let mode_name = match mode {
++            ObfsMode::Http => "http",
++            ObfsMode::Tls => "tls",
++        };
++        let node = Node {
++            name: "test-ss-obfs".into(),
++            address: server_addr.ip().to_string(),
++            port: server_addr.port(),
++            outbound: OutboundConfig::Shadowsocks(ShadowsocksConfig {
++                encryption: Some("aes-128-gcm".into()),
++                password: Some("test-password".into()),
++                plugin: Some("obfs".into()),
++                plugin_opts: Some(format!("obfs={mode_name};obfs-host=example.com")),
++            }),
++            ..Default::default()
++        };
++        let handler = super::super::ShadowsocksHandler::new();
++        let target: SocketAddr = TCP_TARGET.parse().unwrap();
++        let mut stream = handler
++            .dial(&node, target, None, std::time::Duration::from_secs(3))
++            .await
++            .unwrap();
++        assert_legacy_bulk_echo(&mut stream.stream).await;
++    }
++
++    #[tokio::test]
++    async fn http_obfs_ss_end_to_end() {
++        obfs_ss_end_to_end(ObfsMode::Http).await;
++    }
++
++    #[tokio::test]
++    async fn tls_obfs_ss_end_to_end() {
++        obfs_ss_end_to_end(ObfsMode::Tls).await;
++    }
++}
